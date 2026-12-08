@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">咪猪头的大提琴</string>
+    <string name="tap_sample_count">已采样 %1$d 次点按</string>
+    <style name="AppTheme" parent="@style/AppThemeLight" />
+    <style name="AppThemeLight" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowBackground">#F7F1E9</item>
+        <item name="android:colorBackgroundFloating">#FFFBF5</item>
+        <item name="android:colorAccent">#A64329</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

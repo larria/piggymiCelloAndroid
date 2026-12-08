@@ -1,0 +1,46 @@
+plugins {
+    id 'com.android.application' version '8.11.1'
+}
+
+// Keep the signing material in the existing project. CI can supply an alternate path.
+def defaultSigning = new File(rootProject.projectDir.parentFile, 'MagicCardByFlutter/android/key.properties')
+def signingProperties = providers.environmentVariable('CELLO_SIGNING_PROPERTIES')
+        .map { new File(it) }.getOrElse(defaultSigning)
+def signing = new Properties()
+if (signingProperties.isFile()) {
+    signingProperties.withInputStream { signing.load(it) }
+}
+
+android {
+    namespace = 'com.piggymi.cello'
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = 'com.piggymi.cello'
+        minSdk = 24
+        targetSdk = 36
+        versionCode = 2
+        versionName = '1.1.0'
+    }
+
+    signingConfigs {
+        release {
+            if (signingProperties.isFile()) {
+                def keystore = new File(signing.getProperty('storeFile'))
+                storeFile = keystore.isAbsolute() ? keystore : new File(signingProperties.parentFile, 'app/' + keystore.path)
+                storePassword = signing.getProperty('storePassword')
+                keyAlias = signing.getProperty('keyAlias')
+                keyPassword = signing.getProperty('keyPassword')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            signingConfig = signingConfigs.release
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
