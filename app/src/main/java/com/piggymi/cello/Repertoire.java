@@ -6,6 +6,7 @@ import java.util.List;
 final class Repertoire {
     static final String[] LEVELS = {"启蒙", "初级", "中级", "进阶", "高级"};
     static final String[] SKILLS = {"空弦与长弓", "一把位与换弦", "连贯乐句与音程", "换把与复合拍", "舞曲与音乐表现"};
+    static final int IMPORTED = LEVELS.length;
     static final String[] STRINGS = {"C", "G", "D", "A"};
     static final int[] OPEN_MIDI = {36, 43, 50, 57};
     static final String[] LETTERS = {"C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"};
@@ -14,7 +15,39 @@ final class Repertoire {
     record Score(String id, String title, String author, int level, String skill, String tip,
                  int beats, int unit, int bpm, List<List<Note>> bars, String pdf) {
         boolean isPdf() { return pdf != null; }
+        boolean isMidi() { return id.startsWith("midi-"); }
         boolean isImported() { return id.startsWith("local-"); }
+    }
+
+    record Movement(String title, String asset, int pdfPage) {}
+
+    static List<Movement> movements(String id) {
+        String stem = switch (id) {
+            case "suite1" -> "bwv1007";
+            case "suite2" -> "bwv1008";
+            case "suite3" -> "cellosuite3";
+            default -> "";
+        };
+        if (stem.isEmpty()) return java.util.Collections.emptyList();
+        String[] names = id.equals("suite3")
+                ? new String[]{"前奏曲", "阿勒曼德舞曲", "库朗特舞曲", "萨拉班德舞曲", "布列舞曲 I / II", "吉格舞曲"}
+                : new String[]{"前奏曲", "阿勒曼德舞曲", "库朗特舞曲", "萨拉班德舞曲", "小步舞曲 I", "小步舞曲 II", "吉格舞曲"};
+        // Opening pages in the corresponding bundled Mutopia PDF editions (zero-based).
+        int[] pages = switch (id) {
+            case "suite1" -> new int[]{0,2,3,4,4,5,5};
+            case "suite2" -> new int[]{0,1,2,3,4,4,5};
+            default -> new int[]{0,2,3,4,4,5};
+        };
+        List<Movement> tracks = new ArrayList<>(names.length);
+        for (int i = 0; i < names.length; i++) {
+            tracks.add(new Movement(names[i], "scores/midi/" + stem + (i == 0 ? "" : "-" + i) + ".mid", pages[i]));
+        }
+        return tracks;
+    }
+
+    static Score midi(String id, String title) {
+        return new Score(id, title, "本机导入", IMPORTED, "MIDI", "",
+                0, 0, 0, java.util.Collections.emptyList(), null);
     }
 
     static final List<Score> SCORES = java.util.Arrays.asList(

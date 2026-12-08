@@ -1,6 +1,11 @@
 <resources>
     <string name="app_name">咪猪头的大提琴</string>
     <string name="tap_sample_count">已采样 %1$d 次点按</string>
+    <string name="score_playing_bar">正在试听 · 第 %1$d 小节</string>
+    <string name="score_bpm">%1$d BPM</string>
+    <string name="score_midi_time">%1$s / %2$s</string>
+    <string name="score_midi_speed">%1$s×</string>
+    <string name="score_midi_speed_accessibility">MIDI 播放速度 %1$s</string>
     <style name="AppTheme" parent="@style/AppThemeLight" />
     <style name="AppThemeLight" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>

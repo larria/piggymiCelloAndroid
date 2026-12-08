@@ -30,7 +30,24 @@ final class StudioArt {
             case "book" -> { path(canvas,p,12,6,8,4,3,4,3,18,8,18,12,20,16,18,21,18,21,4,16,4,12,6,12,20); path(canvas,p,5.8f,8,8.7f,8); path(canvas,p,15.3f,8,18.2f,8); }
             case "grid" -> { for (int i : new int[]{3,14}) for (int j : new int[]{3,14}) canvas.drawRoundRect(i,j,i+7,j+7,1.5f,1.5f,p); }
             case "next" -> path(canvas,p,9,6,15,12,9,18);
+            case "prev" -> path(canvas,p,15,6,9,12,15,18);
+            case "fullscreen" -> {
+                path(canvas,p,3,9,3,3,9,3); path(canvas,p,15,3,21,3,21,9);
+                path(canvas,p,21,15,21,21,15,21); path(canvas,p,9,21,3,21,3,15);
+            }
+            case "exitFullscreen" -> {
+                path(canvas,p,3,9,9,9,9,3); path(canvas,p,15,3,15,9,21,9);
+                path(canvas,p,21,15,15,15,15,21); path(canvas,p,9,21,9,15,3,15);
+            }
+            case "help" -> {
+                canvas.drawCircle(12,12,9,p);
+                canvas.drawArc(9,6.5f,15,12.5f,180,255,false,p);
+                path(canvas,p,12.75f,12.4f,12,13.6f,12,14.5f);
+                p.setStyle(Paint.Style.FILL);
+                canvas.drawCircle(12,17,1,p);
+            }
             case "back" -> { path(canvas,p,12,5,5,12,12,19); path(canvas,p,5,12,20,12); }
+            case "rewind" -> { path(canvas,p,5,5,5,19); path(canvas,p,18,5,9,12,18,19,18,5); }
             case "arrow" -> { path(canvas,p,14,6,20,12,14,18); path(canvas,p,4,12,20,12); }
             case "play" -> { p.setStyle(Paint.Style.FILL); path(canvas,p,8,4,20,12,8,20,8,4); }
             case "pause" -> { p.setStyle(Paint.Style.FILL); canvas.drawRoundRect(6,4,10,20,1,1,p); canvas.drawRoundRect(14,4,18,20,1,1,p); }
@@ -171,7 +188,8 @@ final class StudioArt {
         private final float density;
         private final String title;
         private int perLine;
-        private int first, last;
+        private final int first, last;
+        private int playingBar = -1, playbackTint;
         private final boolean quiz;
         private final int zoom;
         private final int ink, staffLines, barNumbers, loopTint;
@@ -190,7 +208,20 @@ final class StudioArt {
             setContentDescription(title);
             setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         }
-        void loop(int first, int last) { this.first = first; this.last = last; invalidate(); }
+        void playingBar(int bar, int tint) {
+            playingBar = bar;
+            playbackTint = tint;
+            invalidate();
+        }
+
+        void revealBar(int bar) {
+            if (bar < 0 || perLine == 0) return;
+            int height = 110 + zoom * 10;
+            int top = Math.round((bar / perLine * height + 7) * density);
+            int bottom = Math.min(getHeight(), top + Math.round(height * density));
+            if (bottom > top)
+                requestRectangleOnScreen(new android.graphics.Rect(0, top, getWidth(), bottom), false);
+        }
         @Override protected void onMeasure(int widthSpec, int heightSpec) {
             int width = MeasureSpec.getSize(widthSpec);
             int normal = width / density >= 660 ? 4 : width / density >= 310 ? 2 : 1;
@@ -216,9 +247,16 @@ final class StudioArt {
                 for (int bar = 0; bar < barCount; bar++) {
                     int index = i+bar;
                     float left = noteStart + bar*span;
-                    if (index >= first && index <= last) {
+                    if (index == playingBar || (index >= first && index <= last)) {
                         p.setColor(loopTint);
                         canvas.drawRoundRect(left,top-25,left+span,top+spacing*4+21,5,5,p);
+                    }
+                    if (index == playingBar) {
+                        p.setColor(playbackTint);
+                        p.setStyle(Paint.Style.STROKE);
+                        p.setStrokeWidth(1.4f);
+                        canvas.drawRoundRect(left+1,top-25,left+span-1,top+spacing*4+21,5,5,p);
+                        p.setStyle(Paint.Style.FILL);
                     }
                 }
                 float end = quiz ? lineWidth : noteStart + barCount*span;
@@ -236,7 +274,7 @@ final class StudioArt {
                     if (!quiz) {
                         p.setTypeface(Typeface.DEFAULT);
                         p.setTextSize(9);
-                        p.setColor(barNumbers);
+                        p.setColor(index == playingBar ? ink : barNumbers);
                         canvas.drawText(Integer.toString(index+1),left+4,top-22,p);
                     }
                     List<Repertoire.Note> notes = score.bars().get(index);

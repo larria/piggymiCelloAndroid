@@ -45,6 +45,8 @@ import android.widget.TextView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.ByteArrayInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -64,13 +66,14 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
     private static final String[] NAV_ART = {"home", "tune", "metro", "book", "grid"};
     private static final String[] CHECKS = {"拉空弦，把声音拉稳", "用节拍器慢练一小段", "完整拉一遍喜欢的曲子"};
     private static final String[] DAY_NAMES = {"日", "一", "二", "三", "四", "五", "六"};
-    private static final int MIC_TUNER = 101, MIC_RECORD = 102, PICK_PDF = 103;
+    private static final int MIC_TUNER = 101, MIC_RECORD = 102, PICK_SCORE = 103;
     private static final String PDF_NIGHT_KEY = "pdfNightPaper";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Random random = new Random();
     private SharedPreferences prefs;
     private StudioAudio audio;
+    private ScoreMidiPlayer midiPlayer;
     private FrameLayout root;
     private ScrollView scroller;
     private LinearLayout body;
@@ -79,6 +82,22 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
     private View tempoDisplay, rhythmPad;
     private StudioArt.PulseDot[] beatDots;
     private StudioArt.Gauge gauge;
+    private StudioArt.Staff scoreStaff;
+    private TextView scorePosition, midiTime;
+    private View midiPlay, midiPause, midiReplay, midiSpeed;
+    private View quickPlay, quickPause, metronomeShortcut;
+    private LinearLayout playbackDock;
+    private CelloFingerboard fingerboard;
+    private TextView fingeringLabel;
+    private ScoreTimeline preview;
+    private MidiNotes midiNotes;
+    private String scoreSource;
+    private int pendingScorePosition;
+    private boolean scoreAutoplay, scorePlaybackFailed;
+    private final Runnable followPlayback = this::updateMidiProgress;
+    private SeekBar midiProgress;
+    private boolean scrubbingMidi, builtInPlayback, fingeringUnavailable;
+    private int currentScoreBar = -1;
 
     private String page = "home", journalUp = "home", scoreId = "", query = "", scaleName = "D 大调";
     private int bpm = 72, beats = 4, division = 1, volume = 72, aRef = 440, target = -1, currentBeat = -1;
@@ -120,6 +139,11 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
         super.onCreate(state);
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         audio = new StudioAudio(this);
+        midiPlayer = new ScoreMidiPlayer(this::updateMidiControls, () -> {
+            scorePlaybackFailed=true;
+            updateMidiControls();
+            if (foreground) flash("无法播放这份乐谱，请重试。");
+        }, () -> { if (foreground) flash("此设备的 MIDI 播放器暂不支持变速。"); });
         headingFont = Typeface.createFromAsset(getAssets(),"fonts/NotoSerifSC.ttf");
         numberFont = Typeface.createFromAsset(getAssets(),"fonts/InstrumentSerif.ttf");
         musicFont = Typeface.createFromAsset(getAssets(),"fonts/Bravura.otf");
@@ -134,6 +158,7 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
             page = state.getString("page","home"); scoreId = state.getString("scoreId","");
             target = state.getInt("target",-1); level = state.getInt("level",-1);
             pdfPage = state.getInt("pdfPage"); zoom = state.getInt("zoom"); playBpm = state.getInt("playBpm");
+            pendingScorePosition = state.getInt("scoreTime");
             loop = state.getBoolean("loop"); loopStart = state.getInt("loopStart"); loopEnd = state.getInt("loopEnd");
             journalUp = state.getString("journalUp","home"); query = state.getString("query","");
             favoritesOnly = state.getBoolean("favoritesOnly"); answers = state.getInt("answers");
@@ -155,6 +180,7 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
         bundle.putString("page",page); bundle.putString("scoreId",scoreId); bundle.putInt("target",target);
         bundle.putInt("level",level); bundle.putInt("pdfPage",pdfPage); bundle.putInt("zoom",zoom);
         bundle.putInt("playBpm",playBpm); bundle.putBoolean("loop",loop);
+        bundle.putInt("scoreTime",midiPlayer.duration()>0?midiPlayer.position():pendingScorePosition);
         bundle.putInt("loopStart",loopStart); bundle.putInt("loopEnd",loopEnd);
         bundle.putString("journalUp",journalUp); bundle.putString("query",query);
         bundle.putBoolean("favoritesOnly",favoritesOnly); bundle.putInt("answers",answers);
@@ -169,6 +195,7 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
         foreground = false;
         if (isChangingConfigurations()) resumeMetronome |= audio.isPlaying("metronome");
         audio.stop();
+        closeScorePlayer(midiPlayer.duration()>0?midiPlayer.position():pendingScorePosition,false);
         lastPitch = 0;
         currentBeat = -1;
         if (recorder != null) stopRecording(false);
@@ -217,6 +244,7 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
 
     private void open(String name) {
         if (page.equals(name)) return;
+        if (page.equals("score")) closeScorePlayer(0,false);
         if (page.equals("recordings")) {
             if (recorder != null) stopRecording(false);
             stopPlayer();
@@ -234,6 +262,11 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
         timerView = recordTime = notice = pitchNote = pitchDetail = pitchState = bpmView = tapsLabel = null;
         tempoSlider = null; tempoDisplay = rhythmPad = null;
         gauge = null; beatDots = null;
+        scoreStaff = null; scorePosition = null;
+        midiPlay = midiPause = midiReplay = midiSpeed = null;
+        quickPlay = quickPause = metronomeShortcut = null;
+        fingerboard = null; fingeringLabel = null;
+        midiProgress = null; midiTime = null; scrubbingMidi = false;
         colors();
         int width = getResources().getConfiguration().screenWidthDp;
         wide = width >= 600;
@@ -281,6 +314,8 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
         scroller.setFillViewport(false);
         scroller.setVerticalScrollBarEnabled(false);
         main.addView(scroller,new LinearLayout.LayoutParams(MATCH,0,1));
+        playbackDock=column();
+        add(main,playbackDock);
         FrameLayout flow = new FrameLayout(this);
         scroller.addView(flow,new ScrollView.LayoutParams(MATCH,WRAP));
         body = column();
@@ -321,13 +356,25 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
             bar.addView(iconButton("返回","back",Color.TRANSPARENT,ink,this::navigateBack),
                     new LinearLayout.LayoutParams(dp(48),dp(48)));
             gap(bar,5);
-            addTitleToBar(bar,switch (page) {
+            String label = switch (page) {
                 case "score" -> "乐谱速查";
                 case "timer" -> "今日练习";
                 case "journal" -> "练习记录";
                 case "settings" -> "设置";
                 default -> "练琴工具";
-            });
+            };
+            if (page.equals("score")) {
+                scorePosition = title(label,21,ink);
+                weight(bar,scorePosition);
+                FrameLayout transport=new FrameLayout(this);
+                quickPlay=iconButton("播放乐谱","play",peach,brick,this::toggleScore);
+                quickPause=iconButton("暂停播放乐谱","pause",peach,brick,this::toggleScore);
+                transport.addView(quickPlay,new FrameLayout.LayoutParams(MATCH,MATCH));
+                transport.addView(quickPause,new FrameLayout.LayoutParams(MATCH,MATCH));
+                quickPlay.setVisibility(View.GONE);
+                quickPause.setVisibility(View.GONE);
+                bar.addView(transport,new LinearLayout.LayoutParams(dp(48),dp(48)));
+            } else addTitleToBar(bar,label);
         } else {
             if (!wide) {
                 ImageView face=photo(R.drawable.mi_portrait);
@@ -339,8 +386,8 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
             addTitleToBar(bar,"咪猪头的大提琴");
         }
         if (audio.isPlaying("metronome") && !page.equals("metro")) {
-            bar.addView(iconButton("节拍器正在播放，打开节拍器","metro",peach,brick,() -> open("metro")),
-                    new LinearLayout.LayoutParams(dp(48),dp(48)));
+            metronomeShortcut=iconButton("节拍器正在播放，打开节拍器","metro",peach,brick,() -> open("metro"));
+            bar.addView(metronomeShortcut,new LinearLayout.LayoutParams(dp(48),dp(48)));
         } else if (page.equals("home")) {
             bar.addView(iconButton("练习记录","log",Color.TRANSPARENT,brick,() -> open("journal")),
                     new LinearLayout.LayoutParams(dp(48),dp(48)));
@@ -351,10 +398,11 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
     private void addTitleToBar(LinearLayout bar, String label) { weight(bar,title(label,21,ink)); }
 
     private View navigation() {
+        boolean compactRail=wide && getResources().getConfiguration().screenHeightDp<460;
         LinearLayout nav=wide ? column() : row();
         nav.setBackgroundColor(surface);
-        padded(nav,wide?10:4,wide?18:5,wide?10:4,wide?10:6);
-        if (wide) {
+        padded(nav,wide?10:4,wide&&!compactRail?18:5,wide?10:4,wide&&!compactRail?10:6);
+        if (wide && !compactRail) {
             ImageView face=photo(R.drawable.mi_portrait);
             card(face,peach,14); face.setClipToOutline(true);
             LinearLayout.LayoutParams logo=new LinearLayout.LayoutParams(dp(52),dp(52));
@@ -375,16 +423,22 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
             padded(item,1,3,1,4);
             StudioArt.IconView icon=new StudioArt.IconView(this,NAV_ART[i],checked?brick:muted,21);
             if (checked) card(icon,peach,17);
-            item.addView(icon,new LinearLayout.LayoutParams(dp(51),dp(31)));
-            gap(item,4);
+            item.addView(icon,new LinearLayout.LayoutParams(dp(51),dp(compactRail?26:31)));
+            gap(item,compactRail?2:4);
             add(item,center(strong(NAV[i],12,checked?brick:muted)));
             item.setSelected(checked);
             click(item,Color.TRANSPARENT,14,0,() -> open(dest));
             item.setContentDescription(NAV[i]);
             if (wide) {
-                nav.addView(item,new LinearLayout.LayoutParams(MATCH,dp(65)));
-                gap(nav,5);
+                nav.addView(item,new LinearLayout.LayoutParams(MATCH,dp(compactRail?56:65)));
+                gap(nav,compactRail?3:5);
             } else nav.addView(item,new LinearLayout.LayoutParams(0,WRAP,1));
+        }
+        if (compactRail) {
+            ScrollView scroll=new ScrollView(this);
+            scroll.setFillViewport(true);
+            scroll.addView(nav,new ScrollView.LayoutParams(MATCH,WRAP));
+            return scroll;
         }
         return nav;
     }
@@ -829,10 +883,10 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
     private void library() {
         LinearLayout headline=row();
         weight(headline,title("分级乐谱",34,ink));
-        headline.addView(button("导入 PDF","import",peach,brick,this::pickPdf));
+        headline.addView(button("导入乐谱","import",peach,brick,this::pickScore));
         add(body,headline);
         gap(body,8);
-        add(body,text("从空弦练习到经典组曲，按学习难度找下一首。",14,muted));
+        add(body,text("从空弦练习到经典组曲，也可导入 PDF 和 MIDI。",14,muted));
         gap(body,15);
         LinearLayout search=row();
         card(search,surface,14); padded(search,12,1,9,1);
@@ -855,8 +909,8 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
         weight(search,field);
         add(body,search);
         gap(body,9);
-        add(body,choiceRow(new String[]{"全部","启蒙","初级","中级","进阶","高级","我的 PDF"},
-                new int[]{-1,0,1,2,3,4,5},level,v -> { level=v; render(true); }));
+        add(body,choiceRow(new String[]{"全部","启蒙","初级","中级","进阶","高级","我的导入"},
+                new int[]{-1,0,1,2,3,4,Repertoire.IMPORTED},level,v -> { level=v; render(true); }));
         gap(body,6);
         LinearLayout control=row();
         weight(control,strong("曲库",16,ink));
@@ -885,7 +939,7 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
         Set<String> saved=favorites();
         List<Repertoire.Score> whole=allScores();
         boolean empty=true;
-        for (int i=0;i<6;i++) {
+        for (int i=0;i<=Repertoire.IMPORTED;i++) {
             if (level!=-1&&level!=i) continue;
             ArrayList<Repertoire.Score> shown=new ArrayList<>();
             for(Repertoire.Score score : whole) {
@@ -897,7 +951,7 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
             if (!empty) gap(list,16);
             empty=false;
             LinearLayout rank=row();
-            weight(rank,strong(i==5?"我的 PDF":Repertoire.LEVELS[i]+" · "+Repertoire.SKILLS[i],13,muted));
+            weight(rank,strong(i==Repertoire.IMPORTED?"我的导入":Repertoire.LEVELS[i]+" · "+Repertoire.SKILLS[i],13,muted));
             rank.addView(text(shown.size()+" 首",12,muted));
             padded(rank,2,6,2,9);
             add(list,rank);
@@ -914,19 +968,24 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
             LinearLayout card=box(list,surface,18);
             add(card,strong(favoritesOnly?"没有符合条件的收藏":"没有找到乐谱",16,ink));
             gap(card,8);
-            add(card,text(level==5?"点上方「导入 PDF」添加乐谱。":"试试不同的等级或搜索词。",14,muted));
+            add(card,text(level==Repertoire.IMPORTED?"点「导入乐谱」添加 PDF 或 MIDI。":"试试不同的等级或搜索词。",14,muted));
         }
     }
 
     private Set<String> favorites() { return new TreeSet<>(prefs.getStringSet("favorites",java.util.Collections.emptySet())); }
     private List<Repertoire.Score> allScores() {
         List<Repertoire.Score> scores=new ArrayList<>(Repertoire.SCORES);
-        JSONArray imports=stored("pdfs");
-        for(int i=imports.length()-1;i>=0;i--) {
-            JSONObject obj=imports.optJSONObject(i);
-            if(obj==null || !pdfFile(obj.optString("id")).isFile()) continue;
-            scores.add(Repertoire.pdf(obj.optString("id"),obj.optString("name"),"本机导入",5,"",
-                    "可翻页和放大缩小。会记住上次停留的页码。",obj.optString("id")));
+        for (String key : new String[]{"pdfs","midis"}) {
+            JSONArray imports=stored(key);
+            for(int i=imports.length()-1;i>=0;i--) {
+                JSONObject obj=imports.optJSONObject(i);
+                if(obj==null) continue;
+                String id=obj.optString("id"), name=obj.optString("name");
+                if(key.equals("midis") && midiFile(id).isFile()) scores.add(Repertoire.midi(id,name));
+                if(key.equals("pdfs") && pdfFile(id).isFile())
+                    scores.add(Repertoire.pdf(id,name,"本机导入",Repertoire.IMPORTED,"",
+                            "可翻页和放大缩小。会记住上次停留的页码。",id));
+            }
         }
         return scores;
     }
@@ -966,28 +1025,21 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
         }),new LinearLayout.LayoutParams(dp(48),dp(48)));
         add(body,heading);
         gap(body,5);
-        add(body,text(item.author()+"  ·  "+(item.level()==5?"我的 PDF":Repertoire.LEVELS[item.level()]+"  /  "+item.skill()),13,muted));
+        String detail = item.level()==Repertoire.IMPORTED ? (item.isMidi()?"MIDI":"PDF")
+                : Repertoire.LEVELS[item.level()] + "  /  " + item.skill();
+        add(body,text(item.author()+"  ·  "+detail,13,muted));
         gap(body,17);
-        if(item.isPdf()) pdfScore(item);
+        List<Repertoire.Movement> movements=Repertoire.movements(item.id());
+        if (item.isMidi() || !movements.isEmpty()) midiControls(item,movements);
+        if (item.isPdf()) pdfScore(item);
+        else if (item.isMidi())
+            add(body,button("移除此 MIDI","trash",Color.TRANSPARENT,brick,() -> deleteImportedScore(item)));
         else liveScore(item);
     }
 
     private void liveScore(Repertoire.Score score) {
-        boolean playing=audio.isPlaying("score");
         LinearLayout controls=box(body,surface,12);
-        LinearLayout primary=row();
-        weight(primary,button(playing?"停止试听":"试听乐谱",playing?"stop":"play",brick,onBrick,() -> {
-            if(audio.isPlaying("score")) audio.stopPlayback(); else playNotes(score);
-            render(true);
-        }));
-        gap(primary,8);
-        weight(primary,button(playBpm+" BPM",null,clay,ink,() -> numberDialog("试听速度",
-                "每分钟 "+ (score.unit()==8?"八分":"四分")+"音符数量",playBpm,30,250,v -> {
-                    playBpm=v;
-                    if(audio.isPlaying("score")) playNotes(score);
-                    render(true);
-                })));
-        add(controls,primary);
+        playbackControls(controls,true);
         gap(controls,8);
         LinearLayout secondary=row();
         weight(secondary,button(loop?"循环 "+loopStart+"–"+loopEnd+" 小节":"选择循环小节","repeat",loop?peach:clay,loop?brick:ink,
@@ -998,15 +1050,263 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
         secondary.addView(iconButton("放大谱面","plus",clay,muted,() -> setZoom(zoom+1,true)),new LinearLayout.LayoutParams(dp(48),dp(48)));
         add(controls,secondary);
         gap(body,13);
-        add(body,staff(score,loop?loopStart-1:-1,loop?loopEnd-1:-1,false,zoom));
+        scoreStaff=staff(score,loop?loopStart-1:-1,loop?loopEnd-1:-1,false,zoom);
+        scoreStaff.playingBar(currentScoreBar,brick);
+        add(body,scoreStaff);
+        try {
+            int first=loop?loopStart-1:0, end=loop?loopEnd:score.bars().size();
+            String key=score.id()+"/"+first+"/"+end+"/"+playBpm+"/"+aRef;
+            if (!key.equals(scoreSource)) preview=ScoreTimeline.create(score,first,end,playBpm,aRef);
+            loadScore(key,null,null,preview.midi,loop);
+        } catch (IOException e) {
+            scorePlaybackFailed=true;
+        }
         practiceTip(score.tip());
     }
 
-    private void playNotes(Repertoire.Score item) {
-        List<Repertoire.Note> notes=new ArrayList<>();
-        int start=loop?loopStart-1:0, end=loop?loopEnd:item.bars().size();
-        for (int i=start;i<end;i++) notes.addAll(item.bars().get(i));
-        sequence("score",notes,playBpm,loop);
+    private void midiControls(Repertoire.Score item,List<Repertoire.Movement> movements) {
+        LinearLayout controls=box(body,surface,12);
+        File localFile=item.isMidi()?midiFile(item.id()):null;
+        String asset=null;
+        if (!movements.isEmpty()) {
+            String preference="movement-"+item.id();
+            int selected=Math.max(0, Math.min(movements.size()-1,prefs.getInt(preference,0)));
+            asset=movements.get(selected).asset();
+            CharSequence[] labels=new CharSequence[movements.size()];
+            for (int i=0;i<labels.length;i++) labels[i]=movements.get(i).title();
+            add(controls,button("乐章 · "+labels[selected],"note",clay,ink,() -> {
+                new AlertDialog.Builder(this).setTitle("选择 MIDI 乐章")
+                        .setSingleChoiceItems(labels,selected,(dialog,index) -> {
+                            dialog.dismiss();
+                            if (selected==index) return;
+                            pdfPage=movements.get(index).pdfPage();
+                            prefs.edit().putInt(preference,index).putInt("page-"+item.id(),pdfPage).apply();
+                            closeScorePlayer(0,midiPlayer.playing());
+                            render(false);
+                        }).setNegativeButton("取消",null).show();
+            }));
+            gap(controls,8);
+        }
+        playbackControls(controls,false);
+        loadScore(item.id()+"/"+asset,asset,localFile,null,false);
+        gap(body,12);
+    }
+
+    private void playbackControls(LinearLayout controls,boolean builtIn) {
+        builtInPlayback=builtIn;
+
+        LinearLayout transport=row();
+        FrameLayout playPause=new FrameLayout(this);
+        midiPlay=button(builtIn?"试听乐谱":"播放 MIDI","play",brick,onBrick,this::toggleScore);
+        midiPause=button(builtIn?"暂停试听":"暂停 MIDI","pause",brick,onBrick,this::toggleScore);
+        playPause.addView(midiPlay,new FrameLayout.LayoutParams(MATCH,WRAP));
+        playPause.addView(midiPause,new FrameLayout.LayoutParams(MATCH,WRAP));
+        weight(transport,playPause);
+        gap(transport,8);
+        midiReplay=iconButton("回到开头","rewind",clay,ink,() -> midiPlayer.seek(0));
+        transport.addView(midiReplay,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        gap(transport,8);
+        midiSpeed=button(builtIn?scoreBpmLabel():midiSpeedLabel(),null,clay,ink,
+                builtIn?this::scoreTempoDialog:this::midiSpeedDialog);
+        transport.addView(midiSpeed);
+        add(controls,transport);
+        midiProgress=new SeekBar(this);
+        midiProgress.setMinimumHeight(dp(48));
+        midiProgress.setContentDescription(builtIn?"乐谱播放进度":"MIDI 播放进度");
+        midiProgress.setProgressTintList(ColorStateList.valueOf(brick));
+        midiProgress.setThumbTintList(ColorStateList.valueOf(brick));
+        midiProgress.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onStartTrackingTouch(SeekBar bar) { scrubbingMidi=true; }
+            @Override public void onProgressChanged(SeekBar bar,int progress,boolean fromUser) {
+                if (!fromUser) return;
+                showMidiTime(progress);
+                showFingering(progress,false);
+                if (!scrubbingMidi) midiPlayer.seek(progress);
+            }
+            @Override public void onStopTrackingTouch(SeekBar bar) {
+                scrubbingMidi=false;
+                midiPlayer.seek(bar.getProgress());
+            }
+        });
+        addFingerboard(midiProgress);
+        updateMidiControls();
+    }
+
+    private void updateMidiControls() {
+        if (midiProgress==null) return;
+        boolean playing=midiPlayer.playing(), loading=midiPlayer.loading(), ready=midiPlayer.duration()>0;
+        midiPlay.setVisibility(playing?View.GONE:View.VISIBLE);
+        midiPause.setVisibility(playing?View.VISIBLE:View.GONE);
+        buttonLabel(midiPlay,loading?"正在打开…":scorePlaybackFailed?"重试":
+                builtInPlayback?"试听乐谱":"播放 MIDI");
+        quickPlay.setVisibility(ready && !playing?View.VISIBLE:View.GONE);
+        quickPause.setVisibility(playing?View.VISIBLE:View.GONE);
+        midiPlay.setEnabled(!loading);
+        midiPlay.setAlpha(loading?.6f:1f);
+        midiReplay.setEnabled(ready);
+        midiReplay.setAlpha(ready?1f:.45f);
+        if (!builtInPlayback) {
+            buttonLabel(midiSpeed,midiSpeedLabel());
+            midiSpeed.setContentDescription(getString(R.string.score_midi_speed_accessibility,midiSpeedLabel()));
+        }
+        midiProgress.setEnabled(ready);
+        midiProgress.setMax(Math.max(1,midiPlayer.duration()));
+        updateMidiProgress();
+    }
+
+    private String midiSpeedLabel() {
+        float rate=midiPlayer.speed();
+        return getString(R.string.score_midi_speed,rate==1f?"1":Float.toString(rate));
+    }
+
+    private void midiSpeedDialog() {
+        float[] rates={.5f,.75f,1f,1.25f};
+        CharSequence[] labels={"0.5×","0.75×","1× 原速","1.25×"};
+        int selected=2;
+        for (int i=0;i<rates.length;i++) if (rates[i]==midiPlayer.speed()) selected=i;
+        new AlertDialog.Builder(this).setTitle("MIDI 播放速度")
+                .setSingleChoiceItems(labels,selected,(dialog,index) -> {
+                    dialog.dismiss();
+                    midiPlayer.speed(rates[index]);
+                }).setNegativeButton("取消",null).show();
+    }
+
+    private void updateMidiProgress() {
+        handler.removeCallbacks(followPlayback);
+        if (midiProgress==null) return;
+        boolean playing=midiPlayer.playing();
+        if (!scrubbingMidi) {
+            int position=midiPlayer.position();
+            if (midiProgress.getProgress()/1000!=position/1000) midiProgress.setProgress(position);
+            showMidiTime(position);
+            showFingering(position,playing);
+            if (builtInPlayback && preview!=null && scoreStaff!=null && midiPlayer.duration()>0) {
+                int current=preview.barAt(position);
+                if (currentScoreBar!=current || !playing) {
+                    currentScoreBar=current;
+                    scoreStaff.playingBar(current,brick);
+                    if (playing) scoreStaff.revealBar(current);
+                }
+                String label=playing?getString(R.string.score_playing_bar,current+1):"乐谱速查";
+                if (!label.contentEquals(scorePosition.getText())) scorePosition.setText(label);
+            }
+        }
+        if (playing) handler.postDelayed(followPlayback,45);
+    }
+
+    private void showMidiTime(int position) {
+        int total=midiPlayer.duration();
+        String label=getString(R.string.score_midi_time,duration(position,false),total>0?duration(total,false):"--:--");
+        if (!label.contentEquals(midiTime.getText())) midiTime.setText(label);
+    }
+
+    private String scoreBpmLabel() {
+        return getString(R.string.score_bpm,playBpm);
+    }
+
+    private void scoreTempoDialog() {
+        Repertoire.Score item=findScore(scoreId);
+        if(item==null) return;
+        numberDialog("试听速度","每分钟 "+(item.unit()==8?"八分":"四分")+"音符数量",playBpm,30,250,v -> {
+            if (v==playBpm) return;
+            int position=(int)(midiPlayer.position()*(double)playBpm/v);
+            playBpm=v;
+            reloadScore(position);
+        });
+    }
+
+    private void toggleScore() {
+        if (scorePlaybackFailed) {
+            closeScorePlayer(0,true);
+            render(true);
+            return;
+        }
+        if (!midiPlayer.playing() && midiPlayer.duration()>0) {
+            audio.stop();
+            if(metronomeShortcut!=null) metronomeShortcut.setVisibility(View.GONE);
+        }
+        midiPlayer.toggle();
+    }
+
+    private void closeScorePlayer(int position,boolean autoplay) {
+        midiPlayer.close();
+        handler.removeCallbacks(followPlayback);
+        scoreSource=null;
+        midiNotes=null;
+        fingeringUnavailable=false;
+        currentScoreBar=-1;
+        scorePlaybackFailed=false;
+        pendingScorePosition=position;
+        scoreAutoplay=autoplay;
+    }
+
+    private void reloadScore(int position) {
+        closeScorePlayer(position,midiPlayer.playing() || scoreAutoplay);
+        render(true);
+    }
+
+    private void loadScore(String key,String asset,File file,byte[] generated,boolean repeat) {
+        if (key.equals(scoreSource)) {
+            updateMidiControls();
+            return;
+        }
+        scoreSource=key;
+        midiNotes=null;
+        fingeringUnavailable=false;
+        int position=pendingScorePosition;
+        pendingScorePosition=0;
+        boolean autoplay=scoreAutoplay;
+        scoreAutoplay=false;
+        midiPlayer.open(this,asset,file,generated,repeat,autoplay,position);
+        new Thread(() -> {
+            MidiNotes timeline=null;
+            try(InputStream input=generated!=null?new ByteArrayInputStream(generated):
+                    file!=null?new FileInputStream(file):getAssets().open(asset)) {
+                timeline=MidiNotes.read(input);
+            } catch(IOException ignored) {
+                // The Android player can still play some files whose timing the fingerboard cannot follow.
+            }
+            MidiNotes result=timeline;
+            runOnUiThread(() -> {
+                if (isDestroyed() || !key.equals(scoreSource)) return;
+                midiNotes=result;
+                fingeringUnavailable=result==null;
+                updateMidiProgress();
+            });
+        },"Read MIDI fingering").start();
+    }
+
+    private void addFingerboard(SeekBar progress) {
+        boolean pinned=getResources().getConfiguration().screenHeightDp>=420;
+        LinearLayout panel=box(pinned?playbackDock:body,surface,10);
+        if (pinned) {
+            LinearLayout.LayoutParams lp=(LinearLayout.LayoutParams)panel.getLayoutParams();
+            lp.gravity=Gravity.CENTER_HORIZONTAL;
+            lp.width=dp(Math.max(200,panelWidth-(wide?48:36)));
+            lp.bottomMargin=dp(6);
+            panel.setLayoutParams(lp);
+        } else gap(body,8);
+        LinearLayout status=row();
+        weight(status,strong("四弦指法参考",13,ink));
+        midiTime=text("",13,muted);
+        status.addView(midiTime);
+        add(panel,status);
+        add(panel,progress);
+        fingerboard=new CelloFingerboard(this,ink,muted,dark?0xff8a7165:0xffa59083,brick,onBrick);
+        panel.addView(fingerboard,new LinearLayout.LayoutParams(MATCH,dp(82)));
+        fingeringLabel=text("播放时显示弦和左手指位",12,muted);
+        fingeringLabel.setLines(wide?1:2);
+        fingeringLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        add(panel,fingeringLabel);
+    }
+
+    private void showFingering(int position,boolean animate) {
+        if(fingerboard==null) return;
+        int[] pitches=midiNotes==null?MidiNotes.SILENCE:midiNotes.at(position);
+        String label=fingerboard.show(pitches,animate);
+        if (fingeringUnavailable) label="此文件可播放，暂无同步指法";
+        else if (label!=null && label.isEmpty()) label="等待下一个音";
+        if (label!=null && !label.contentEquals(fingeringLabel.getText())) fingeringLabel.setText(label);
     }
 
     private void sequence(String kind,List<Repertoire.Note> notes,int bpm,boolean repeat) {
@@ -1029,8 +1329,7 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
                 .setView(fields).setNegativeButton("取消",null)
                 .setNeutralButton("关闭循环",(d,w) -> {
                     loop=false;
-                    if(audio.isPlaying("score")) playNotes(item);
-                    render(true);
+                    reloadScore(0);
                 })
                 .setPositiveButton("开启循环",null).create();
         dialog.setOnShowListener(v -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(ok -> {
@@ -1038,8 +1337,8 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
             if(a<1||a>max){start.setError("填写 1 到 "+max);return;}
             if(b<a||b>max){end.setError("填写 "+a+" 到 "+max);return;}
             loop=true; loopStart=a; loopEnd=b;
-            if(audio.isPlaying("score")) playNotes(item);
-            dialog.dismiss(); render(true);
+            dialog.dismiss();
+            reloadScore(0);
         }));
         dialog.show();
     }
@@ -1074,6 +1373,7 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
     }
 
     private File pdfFile(String name) { return new File(getFilesDir(),"scores/"+name+".pdf"); }
+    private File midiFile(String name) { return new File(getFilesDir(),"scores/"+name+".mid"); }
     private File ensurePdf(Repertoire.Score item) throws IOException {
         File file=pdfFile(item.id());
         if (!file.isFile() && !item.isImported()) {
@@ -1130,7 +1430,7 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
                     if(owner!=body||isDestroyed()) return;
                     loader.removeAllViews();
                     add(loader,text("无法打开这份乐谱。请检查是否为有效且未加密的 PDF。",14,ink));
-                    if(item.isImported()) add(loader,button("移除此 PDF","trash",clay,brick,() -> deletePdf(item)));
+                    if(item.isImported()) add(loader,button("移除此 PDF","trash",clay,brick,() -> deleteImportedScore(item)));
                 });
             }
         },"Read score PDF").start();
@@ -1180,7 +1480,7 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
         pan.addView(imageArea,new FrameLayout.LayoutParams(WRAP,WRAP));
         add(owner,pan);
         practiceTip(item.tip());
-        if(item.isImported()) add(owner,button("移除此 PDF","trash",Color.TRANSPARENT,brick,() -> deletePdf(item)));
+        if(item.isImported()) add(owner,button("移除此 PDF","trash",Color.TRANSPARENT,brick,() -> deleteImportedScore(item)));
     }
 
     private ColorMatrixColorFilter pdfNightPaper() {
@@ -1206,11 +1506,16 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
         render(false);
     }
 
-    private void pickPdf() {
+    private void pickScore() {
         if (importing) return;
         Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        pick.setType("application/pdf"); pick.addCategory(Intent.CATEGORY_OPENABLE);
-        try { startActivityForResult(pick,PICK_PDF); }
+        pick.setType("*/*");
+        pick.addCategory(Intent.CATEGORY_OPENABLE);
+        pick.putExtra(Intent.EXTRA_MIME_TYPES,new String[]{
+                "application/pdf","audio/midi","audio/x-midi","application/midi","application/x-midi",
+                "application/octet-stream"
+        });
+        try { startActivityForResult(pick,PICK_SCORE); }
         catch(android.content.ActivityNotFoundException e){ flash("找不到系统文件选择器。"); }
     }
 
@@ -1218,56 +1523,79 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
         super.onActivityResult(request,result,data);
         if(result!=RESULT_OK||data==null||data.getData()==null) return;
         if(request==EXPORT_RECORDING) { exportRecording(data.getData(),exportFile); return; }
-        if(request!=PICK_PDF) return;
+        if(request!=PICK_SCORE) return;
         importing=true;
         flash("正在打开并保存乐谱…");
         Uri uri=data.getData();
-        new Thread(() -> importPdf(uri),"Import score PDF").start();
+        new Thread(() -> importScore(uri),"Import score file").start();
     }
 
-    private void importPdf(Uri uri) {
-        String id="local-"+UUID.randomUUID();
-        File dest=pdfFile(id);
+    private void importScore(Uri uri) {
+        File temporary=null;
         try {
-            File dir=dest.getParentFile();
+            File dir=new File(getFilesDir(),"scores");
             if(!dir.isDirectory()&&!dir.mkdirs()&&!dir.isDirectory()) throw new IOException();
             String name="导入的乐谱";
             try(Cursor cursor=getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)) {
                 if(cursor!=null && cursor.moveToFirst() && cursor.getString(0)!=null)
-                    name=cursor.getString(0).replaceFirst("(?i)\\.pdf$","").trim();
+                    name=cursor.getString(0).replaceFirst("(?i)\\.(pdf|mid|midi)$","").trim();
             }
             if(name.isEmpty()) name="导入的乐谱";
             if(name.length()>120) name=name.substring(0,120);
-            try(InputStream input=getContentResolver().openInputStream(uri)) { copy(input,dest); }
-            try(PdfRenderer reader=new PdfRenderer(ParcelFileDescriptor.open(dest,ParcelFileDescriptor.MODE_READ_ONLY))) {
-                if(reader.getPageCount()<1) throw new IOException();
+            temporary=File.createTempFile("import-",".tmp",dir);
+            try(InputStream input=getContentResolver().openInputStream(uri)) { copy(input,temporary); }
+            boolean midi;
+            try(FileInputStream input=new FileInputStream(temporary)) {
+                midi=input.read()=='M' && input.read()=='T' && input.read()=='h' && input.read()=='d';
             }
+            if(midi) requirePlayableMidi(temporary);
+            else {
+                try(PdfRenderer reader=new PdfRenderer(ParcelFileDescriptor.open(temporary,ParcelFileDescriptor.MODE_READ_ONLY))) {
+                    if(reader.getPageCount()<1) throw new IOException();
+                }
+            }
+            String id=(midi?"midi-":"local-")+UUID.randomUUID();
             JSONObject entry=new JSONObject().put("id",id).put("name",name);
+            if (!temporary.renameTo(midi?midiFile(id):pdfFile(id))) throw new IOException();
             runOnUiThread(() -> {
                 importing=false;
-                append("pdfs",entry);
+                append(midi?"midis":"pdfs",entry);
                 if(isDestroyed()) return;
                 if(page.equals("library")) {
-                    level=5; query=""; favoritesOnly=false;
+                    level=Repertoire.IMPORTED; query=""; favoritesOnly=false;
                     openScore(findScore(id));
-                } else flash("乐谱已保存到「我的 PDF」。");
+                } else flash("乐谱已保存到「我的导入」。");
             });
         } catch(Exception e) {
-            dest.delete();
             runOnUiThread(() -> {
                 importing=false;
-                if(!isDestroyed()) flash("导入失败。请选择未加密的 PDF，文件大小上限为 50 MB。");
+                if(!isDestroyed()) flash("导入失败。请选择有效的 .mid、.midi 或未加密的 PDF（最大 50 MB）。");
             });
+        } finally {
+            if(temporary!=null) temporary.delete();
         }
     }
 
-    private void deletePdf(Repertoire.Score item) {
+    private void requirePlayableMidi(File file) throws IOException {
+        MediaPlayer probe=new MediaPlayer();
+        try (FileInputStream input=new FileInputStream(file)) {
+            probe.setDataSource(input.getFD());
+            probe.prepare();
+            if(probe.getDuration()<=0) throw new IOException();
+        } finally {
+            probe.release();
+        }
+    }
+
+    private void deleteImportedScore(Repertoire.Score item) {
         new AlertDialog.Builder(this).setTitle("移除这份乐谱？")
                 .setMessage("会删除 App 内保存的副本。")
                 .setNegativeButton("取消",null)
                 .setPositiveButton("移除",(d,w) -> {
-                    if(!pdfFile(item.id()).delete()) { flash("无法删除 PDF，请重试。"); return; }
-                    removeStored("pdfs",item.id());
+                    boolean midi=item.isMidi();
+                    File file=midi?midiFile(item.id()):pdfFile(item.id());
+                    if(file.exists()&&!file.delete()) { flash("无法删除这份乐谱，请重试。"); return; }
+                    removeStored(midi?"midis":"pdfs",item.id());
                     Set<String> saved=favorites(); saved.remove(item.id());
                     prefs.edit().putStringSet("favorites",saved).remove("page-"+item.id()).apply();
                     open("library");
@@ -1484,6 +1812,9 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
         header(body,"练琴工具箱","练耳、认谱、听回放，把每一小步练扎实。");
         LinearLayout[] panels=split(body,panelWidth>=780,20);
         LinearLayout learning=box(panels[0],surface,4);
+        add(learning,linkRow("大提琴模拟器","四弦指板 · 拨弦、拉弓与全屏演奏","wave",peach,brick,
+                () -> startActivity(new Intent(this,CelloSimulatorActivity.class))));
+        divider(learning);
         add(learning,linkRow("音阶与长音","四组常用音阶 · 可试听和播放持续音","note",greenBg,green,() -> open("scales")));
         divider(learning);
         add(learning,linkRow("一把位指板","四根弦的音名、指法与示范音","hand",clay,brick,() -> open("fingers")));
@@ -1534,7 +1865,7 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
         LinearLayout pref=box(body,surface,4);
         add(pref,linkRow("基准音 A4",aRef+" Hz","tune",greenBg,green,this::tuningDialog));
         divider(pref);
-        add(pref,linkRow("练琴时保持屏幕常亮",keepScreen?"已开启 · 调音、节拍、乐谱、计时":"已关闭",
+        add(pref,linkRow("练琴时保持屏幕常亮",keepScreen?"已开启 · 调音、节拍、乐谱、计时、模拟器":"已关闭",
                 "timer",clay,brick,() -> {
                     keepScreen=!keepScreen;
                     prefs.edit().putBoolean("keepScreen",keepScreen).apply();
@@ -1544,12 +1875,12 @@ public final class MainActivity extends StudioUi implements StudioAudio.Listener
         LinearLayout detail=box(body,surface,15);
         textBlock(detail,"App 里的级别按练习难度划分。启蒙和初级练习包含原创谱与传统旋律改编。",14);
         gap(detail,10);
-        textBlock(detail,"巴赫组曲来自 Mutopia Project。第一组曲由 Andreas Scherer 制谱，属公有领域。第二组曲由 Hajo Dezelski 制谱，采用 CC BY-SA 3.0。第三组曲由 Stelios Samelis 制谱，属公有领域。原谱与许可信息随 App 一并提供。",14);
+        textBlock(detail,"巴赫组曲 PDF 和 MIDI 来自 Mutopia Project。第一组曲由 Andreas Scherer 制谱，属公有领域。第二组曲由 Hajo Dezelski 制谱，采用 CC BY-SA 3.0。第三组曲由 Stelios Samelis 制谱，属公有领域。原文件与许可信息随 App 一并提供。",14);
         gap(detail,8);
         add(detail,button("查看 Mutopia Project","book",clay,brick,() -> external("https://www.mutopiaproject.org/")));
         section(body,"本机数据");
         LinearLayout local=box(body,clay,15);
-        textBlock(local,"麦克风只用于调音与练习录音。录音、导入的谱、收藏和笔记保存在此设备。",14);
+        textBlock(local,"麦克风只用于调音与练习录音。录音、导入的 PDF 和 MIDI、收藏及笔记保存在此设备。",14);
     }
 
     private View themeOptions() {
